@@ -1,0 +1,139 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>BSG: Basic Shooter Game</title>
+<meta name="claude:search" content="BSG (Basic Shooter Game) is a minimalist top-down shooter with bots, deathmatch, teams, capture the flag, orbs, sound and a map painter. Flat simple 2D arena style.">
+<style>
+:root{color-scheme:light;--bg:#eef0f2;--ink:#1d2430;--line:#b9c0ca;--box:#fff}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#171b22;--ink:#e6e9ee;--line:#3b4352;--box:#222833}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#171b22;--ink:#e6e9ee;--line:#3b4352;--box:#222833}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif;padding:8px}
+main{max-width:960px;margin:auto}h1{font-size:32px;margin:4px 0}
+.bar{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;align-items:center}
+select,button{font:inherit;color:var(--ink);background:var(--box);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+canvas{width:100%;display:block;background:#fafafa;touch-action:none;cursor:crosshair}[hidden]{display:none!important}
+</style>
+<main>
+<section id="menu"><h1>BSG</h1><p id="wallet"></p>
+<div class="bar"><label>Weapon <select id="main"></select></label><label>Side <select id="side"></select></label></div>
+<div class="bar" id="lobbies"></div>
+<div class="bar"><button id="practice">Practice / map editor</button></div><p id="status"></p></section>
+<section id="game" hidden>
+<div class="bar"><button id="back">Menu</button><select id="mode" aria-label="Mode"><option value="dm">Deathmatch</option><option value="team">Teams</option><option value="ctf">Capture the flag</option></select><select id="nbots" aria-label="Bots"></select><button id="go">Start match</button></div>
+<div class="bar" id="editor"><select id="brush" aria-label="Map editor"><option value="">Editor off</option><option value="#">Paint wall</option><option value="%">Paint bush</option><option value="^">Raise ground</option><option value="v">Paint water</option><option value=".">Erase</option></select><label><input type="checkbox" id="custom"> Play my map</label></div>
+<b id="info"></b><canvas id="c" width="960" height="640"></canvas>
+<p>WASD move, Shift sprint, mouse shoot, 1 / 2 swap, Q wall. High ground: more damage. Water: slower, less damage.</p></section>
+<div class="bar"><label><input type="checkbox" id="music" checked> Music</label><label><input type="checkbox" id="sfx" checked> Sound effects</label></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/firebase@12.0.0/firebase-app-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/firebase@12.0.0/firebase-auth-compat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/firebase@12.0.0/firebase-database-compat.js"></script>
+<script src="config.js"></script>
+<script>
+const $=id=>document.getElementById(id),g=$('c').getContext('2d'),W=24,H=16,T=40,NAMES=['Blocks','Hill','River'];
+// name, damage, cooldown ms, speed, spread, pellets, life s
+const MAIN=[['Rifle',14,160,620,.04,1,.9],['Shotgun',9,700,520,.3,6,.4],['Sniper',60,1100,1100,0,1,1],['SMG',8,80,560,.12,1,.6],['Launcher',45,1200,330,0,1,1.3]];
+const SIDE=[['Pistol',12,300,560,.03,1,.8],['Knife',35,500,400,0,1,.12],['Slingshot',20,650,420,.05,1,1],['Burst pistol',7,450,600,.08,3,.6],['Shield (halves damage)',0,999,0,0,0,0]];
+MAIN.forEach((w,i)=>$('main').add(new Option(w[0],i)));SIDE.forEach((w,i)=>$('side').add(new Option(w[0],i)));
+for(let i=0;i<10;i++)$('nbots').add(new Option(i+' bots',i));
+const ITEMS=[['+','#d64545'],['b','#e58a8a'],['E','#d9a400'],['M','#8a6a45'],['$','#2c9a5b']];
+const make=f=>[...Array(W*H)].map((_,n)=>{const x=n%W,y=n/W|0;return x<1||y<1||x>W-2||y>H-2?'#':f(x,y)}).join('');
+const MAPS=[make((x,y)=>x%6==3&&y%5>1?'#':'.'),make((x,y)=>Math.abs(x-11.5)<3&&Math.abs(y-7.5)<2?'^':x%8==4&&y>3&&y<12?'#':y%7==3&&x%5<2?'%':'.'),make((x,y)=>y==8&&x%9>2?'v':(x+y)%7==0&&y%3==0?'#':(x*y)%13==5?'%':'.')];
+const clear=m=>[...m].map((c,n)=>[2,3,11,20,21].includes(n%W)&&[2,3,5,7,9,11,13].includes(n/W|0)?'.':c).join('');
+let mine=MAPS[0],orbs=0;try{mine=localStorage.bsgMap||mine;orbs=+localStorage.bsgOrbs||0}catch(e){}
+const save=(k,v)=>{try{localStorage[k]=v}catch(e){}};
+const wallet=d=>{orbs=Math.max(0,orbs+d);save('bsgOrbs',orbs);$('wallet').textContent='Orbs: '+orbs};wallet(0);
+const me={x:100,y:100,a:0,hp:100,st:100,slot:0,cd:0,mat:2,walls:[],taken:[],shots:[],rid:0,flag:0,cap:0,slow:0,t:0};
+let myId='me',others={},bots={},R=null,G=mine,end=0,lobby=null,seat=null,db=null,uid,seats={},waiting=false,keys={},mouse={x:0,y:0,d:0},seen=new Set(),bullets=[],acc=0,sent=0,paid=0,stepT=0;
+
+// sound: everything is synthesized, so there are no audio files
+let ac,note=0;
+function tone(f,d=.1,v=.05,type='square',to=f){if(!ac)return;const o=ac.createOscillator(),a=ac.createGain(),t=ac.currentTime;o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+d);a.gain.setValueAtTime(v,t);a.gain.exponentialRampToValueAtTime(.001,t+d);o.connect(a).connect(ac.destination);o.start();o.stop(t+d)}
+const sfx=(...a)=>{if($('sfx').checked)tone(...a)};
+const SND={shot:v=>sfx(220,.09,v,'sawtooth',60),walk:()=>sfx(90,.05,.03,'triangle',60),run:()=>sfx(130,.05,.05,'triangle',70),water:()=>sfx(400,.12,.04,'sine',900),hit:()=>sfx(150,.15,.08,'square',50),item:()=>sfx(600,.15,.05,'sine',1200),wall:()=>sfx(70,.2,.08),win:()=>[523,659,784,1047].forEach((f,i)=>setTimeout(()=>sfx(f,.2,.06),i*150)),lose:()=>[392,330,262,196].forEach((f,i)=>setTimeout(()=>sfx(f,.25,.06),i*180))};
+addEventListener('pointerdown',()=>{ac=ac||new AudioContext();ac.resume()});
+setInterval(()=>{if($('music').checked)tone([131,196,165,196,147,220,175,220][note++%8],.28,.025,'triangle')},320);
+
+const list=()=>Object.values(others);
+const isHost=()=>!list().some(p=>p.t<me.t);
+const idx=id=>R?R.p.indexOf(id):-1;
+const team=id=>R.mode=='dm'?id:idx(id)%2;
+const who=id=>id==myId?me:bots[id]||others[id];
+const color=id=>!R||idx(id)<0?'#888':R.mode=='dm'?`hsl(${idx(id)*67%360},70%,45%)`:(R.mode=='team'?['#d43c3c','#2f62d9']:['#2c9a5b','#d9a400'])[idx(id)%2];
+function cell(x,y){const i=x/T|0,j=y/T|0,n=j*W+i;if(x<0||y<0||i>=W||j>=H)return'#';return[me,...list()].some(p=>R&&p.rid==R.id&&p.walls?.includes(n))?'#':G[n]}
+const base=t=>({x:t?W*T-100:100,y:H*T/2});
+function spot(i){let x=[2,21,11][i%3],y=[2,13,7,5,9,3][i/3|0];if(R.mode!='dm'){const k=i>>1;x=i%2?(k<7?21:20):(k<7?2:3);y=[2,3,5,7,9,11,13][k%7]}return{x:x*T+20,y:y*T+20}}
+function spawn(){const i=idx(myId);bullets=[];seen.clear();paid=0;acc=0;Object.assign(me,spot(Math.max(0,i)),{hp:100,st:100,mat:2,walls:[],taken:[],shots:[],flag:0,cap:0,rid:i<0?0:R.id})}
+function begin(){const n=+$('nbots').value||(lobby==null?1:0),ids=[myId,...list().map(p=>p.id)].slice(0,9);
+if(ids.length+n<2)return $('status').textContent=$('info').textContent='Need 2 players. Add a bot.';
+const map=lobby??(Math.random()*3|0);G=clear(lobby==null&&$('custom').checked?mine:MAPS[map]);
+R={id:Date.now(),p:[...ids,...[...Array(n)].map((_,i)=>'bot'+i)],mode:$('mode').value,map,win:null};end=Date.now()+180000;spawn();
+bots={};for(const id of R.p.slice(ids.length))bots[id]={...spot(idx(id)),a:0,hp:100,cd:Date.now()+1500,slow:0}}
+function add(from,s){if(seen.has(s.id))return;seen.add(s.id);bullets.push({...s,from});if(from!=myId)SND.shot(.015)}
+function shoot(from,o,w,now){for(let k=0;k<w[5];k++){const b=o.a+(Math.random()-.5)*w[4]*2,s={id:from+now+'-'+k,f:from,n:now,x:o.x|0,y:o.y|0,vx:Math.cos(b)*w[3]|0,vy:Math.sin(b)*w[3]|0,d:w[1]*(cell(o.x,o.y)=='^'?1.25:1)|0,l:w[6]};add(from,s);me.shots=[...me.shots.filter(q=>now-q.n<600),s].slice(-30)}if(from==myId)SND.shot(.06)}
+function move(o,dx,dy){if(cell(o.x+dx+Math.sign(dx)*12,o.y)!='#')o.x+=dx;if(cell(o.x,o.y+dy+Math.sign(dy)*12)!='#')o.y+=dy}
+// breadth-first search from the target back to the bot; returns the next tile to walk to
+function route(from,to){const at=p=>(p.y/T|0)*W+(p.x/T|0),s=at(from),e=at(to),prev={[e]:e},q=[e];for(let h=0;h<q.length&&!(s in prev);h++)for(const d of[1,-1,W,-W]){const n=q[h]+d;if(!(n in prev)&&cell(n%W*T+20,(n/W|0)*T+20)!='#'){prev[n]=q[h];q.push(n)}}const n=prev[s];return n==null||n==e?to:{x:n%W*T+20,y:(n/W|0)*T+20}}
+const sees=(a,b)=>{const d=Math.hypot(b.x-a.x,b.y-a.y);for(let i=0;i<d;i+=10)if(cell(a.x+(b.x-a.x)*i/d,a.y+(b.y-a.y)*i/d)=='#')return false;return true};
+function think(dt,now){for(const[id,b]of Object.entries(bots)){if(b.hp<=0)continue;let t,best=1e9;for(const o of R.p){const p=who(o);if(!p||p.hp<=0||team(o)===team(id)||(!bots[o]&&p.rid!=R.id))continue;const d=Math.hypot(p.x-b.x,p.y-b.y);if(d<best){best=d;t=p}}if(!t)continue;
+const see=sees(b,t);if(!see||best>180){const p=route(b,t),m=Math.hypot(p.x-b.x,p.y-b.y)||1,sp=90*dt*(cell(b.x,b.y)=='v'?.6:1)*(now<b.slow?.4:1);move(b,(p.x-b.x)/m*sp,(p.y-b.y)/m*sp)}
+b.a=Math.atan2(t.y-b.y,t.x-b.x);if(see&&best<420&&now>b.cd){b.cd=now+900;shoot(id,{x:b.x,y:b.y,a:b.a+(Math.random()-.5)*.3},SIDE[0],now)}}}
+const items=()=>R?[...Array(10)].map((_,i)=>{let n=(R.id+i*7919)%(W*H);while(G[n]!='.')n=(n+1)%(W*H);return{i,k:i%5,x:n%W*T+20,y:(n/W|0)*T+20}}):[];
+const gone=i=>me.taken.includes(i)||list().some(p=>p.rid==R.id&&p.taken?.includes(i));
+function step(dt,now){
+if(!R)return;const live=me.rid==R.id&&me.hp>0&&!R.win;
+if(live){acc+=dt;while(acc>=1){acc--;wallet(1)}
+let dx=(keys.d?1:0)-(keys.a?1:0),dy=(keys.s?1:0)-(keys.w?1:0),sp=150,run=keys.shift&&me.st>0&&(dx||dy);
+if(run){sp=240;me.st-=35*dt}else me.st=Math.min(100,me.st+15*dt);
+const wet=cell(me.x,me.y)=='v';if(wet)sp*=.6;if(now<me.slow)sp*=.4;const m=Math.hypot(dx,dy)||1;move(me,dx/m*sp*dt,dy/m*sp*dt);
+if((dx||dy)&&now>stepT){stepT=now+(run?220:340);SND[wet?'water':run?'run':'walk']()}
+me.a=Math.atan2(mouse.y-me.y,mouse.x-me.x);const w=me.slot?SIDE[$('side').value]:MAIN[$('main').value];
+if(mouse.d&&!$('brush').value&&now>me.cd&&w[5]){me.cd=now+w[2];shoot(myId,me,w,now)}
+for(const it of items())if(!gone(it.i)&&Math.hypot(it.x-me.x,it.y-me.y)<22){me.taken.push(it.i);SND.item();if(it.k<2)me.hp=Math.min(100,me.hp+(it.k?20:50));if(it.k==2)me.st=100;if(it.k==3)me.mat+=3;if(it.k==4)wallet(10)}
+if(R.mode=='ctf'){const t=team(myId),a=base(1-t),h=base(t);if(Math.hypot(a.x-me.x,a.y-me.y)<28)me.flag=1;if(me.flag&&Math.hypot(h.x-me.x,h.y-me.y)<28)me.cap=1}}
+const host=isHost();if(host&&!R.win)think(dt,now);
+bullets=bullets.filter(b=>{b.x+=b.vx*dt;b.y+=b.vy*dt;b.l-=dt;if(b.l<0||cell(b.x,b.y)=='#')return false;
+for(const id of R.p){const p=who(id);if(!p||id==b.from||p.hp<=0||team(id)===team(b.from)||Math.hypot(p.x-b.x,p.y-b.y)>14)continue;
+if((id==myId&&live)||(bots[id]&&host)){if(R.mode=='ctf'){p.flag=0;p.slow=now+1500;move(p,Math.sign(b.vx)*25,Math.sign(b.vy)*25)}else p.hp-=b.d*(p==me&&me.slot&&$('side').value==4?.5:1)*(cell(p.x,p.y)=='v'?.75:1);if(p==me)SND.hit()}return false}return true});
+if(host){const all=R.p.map(id=>({id,p:who(id)})).filter(o=>o.p);
+if(!R.win){const alive=all.filter(o=>!bots[o.id]&&o.p.rid!=R.id?now-R.id<3000:o.p.hp>0),cap=all.find(o=>o.p.cap&&o.p.rid==R.id),sides=new Set(alive.map(o=>team(o.id)));
+if(cap)R.win=String(team(cap.id));else if(sides.size<2)R.win=sides.size?String([...sides][0]):'none';else if(end<now)R.win=R.mode=='ctf'?'none':String(team(alive.sort((a,b)=>b.p.hp-a.p.hp)[0].id));
+if(R.win)R.over=now}else if(now-(R.over||=now)>8000)begin()}
+if(R.win&&!paid){paid=1;if(me.rid==R.id&&R.win!='none'){const won=String(team(myId))==R.win;wallet(won?100:-30);SND[won?'win':'lose']()}}}
+function dot(p,id){if(p.hp<=0)return;if(id!=myId&&cell(p.x,p.y)=='%'&&Math.hypot(p.x-me.x,p.y-me.y)>70)return;g.fillStyle=color(id);g.beginPath();g.arc(p.x,p.y,13,0,7);g.fill();g.fillRect(p.x-15,p.y-22,30*p.hp/100,4);g.fillStyle='#111';if(p.flag)g.fillText('⚑',p.x-5,p.y-26);g.strokeStyle='#111';g.lineWidth=id==myId?4:2;g.beginPath();g.moveTo(p.x,p.y);g.lineTo(p.x+Math.cos(p.a)*18,p.y+Math.sin(p.a)*18);g.stroke()}
+function draw(){g.font='bold 16px system-ui';for(let n=0;n<W*H;n++){const x=n%W*T,y=(n/W|0)*T;g.fillStyle={'#':'#3d4451','%':'#a9c7a0','^':'#e3d5b5',v:'#8fc0e8'}[cell(x,y)]||'#fafafa';g.fillRect(x,y,T,T)}
+if(R){for(const it of items())if(!gone(it.i)){g.fillStyle=ITEMS[it.k][1];g.fillText(ITEMS[it.k][0],it.x-5,it.y+5)}
+if(R.mode=='ctf')[0,1].forEach(t=>{g.fillStyle=t?'#d9a400':'#2c9a5b';g.fillText('⚑ base',base(t).x-22,base(t).y)});
+for(const id of R.p){const p=who(id);if(p&&id!=myId&&(bots[id]||p.rid==R.id))dot(p,id)}}
+if(!R||me.rid==R.id)dot(me,myId);g.fillStyle='#111';for(const b of bullets)g.fillRect(b.x-3,b.y-3,6,6);
+const left=R?Math.max(0,(end-Date.now())/1000|0):180;
+$('info').textContent=`${lobby==null?'Practice':NAMES[lobby]+' '+(list().length+1)+'/9'} | Orbs ${orbs} | HP ${Math.max(0,me.hp|0)} | Sprint ${me.st|0} | Walls ${me.mat} | ${left/60|0}:${String(left%60).padStart(2,'0')}${R?.win?' | Round over':R&&me.rid!=R.id?' | Spectating until next round':R&&me.hp<=0?' | Out until next round':''}`}
+
+function show(inGame){$('menu').hidden=inGame;$('game').hidden=!inGame;$('editor').hidden=lobby!=null}
+function reset(){R=null;bots={};others={};bullets=[];keys={};$('brush').value=''}
+function leave(){if(lobby!=null){const a=db.ref(`rooms/${lobby}`),r=db.ref(`rooms/${lobby}/${seat}`),s=db.ref(`seats/${lobby}/${seat}`);a.off();r.onDisconnect().cancel();s.onDisconnect().cancel();r.remove();s.remove()}lobby=null;myId='me';me.t=0;reset();show(false)}
+let joining=false;async function join(m){if(lobby!=null||joining)return;joining=true;try{for(let i=0;i<9;i++){const s=db.ref(`seats/${m}/${i}`),res=await s.transaction(v=>v===null?uid:undefined,undefined,false);if(!res.committed)continue;
+reset();waiting=false;lobby=m;seat=i;myId=Math.random().toString(36).slice(2,8);me.t=Date.now()+Math.random();me.rid=0;G=clear(MAPS[m]);
+const r=db.ref(`rooms/${m}/${i}`);r.onDisconnect().remove();s.onDisconnect().remove();db.ref(`rooms/${m}`).on('value',receive);$('status').textContent='';show(true);return}}finally{joining=false}}
+function receive(snap){others={};Object.entries(snap.val()||{}).forEach(([i,p])=>{if(+i!=seat&&p.id)others[p.id]=p});
+for(const p of list()){for(const s of p.shots||[])if(R&&p.rid==R.id&&s.f!=myId)add(s.f,s);
+const h=p.R;if(h&&p.t<me.t&&!list().some(q=>q.t<p.t)){if(!R||R.id!=h.id){const late=!R&&h.left<177;R={...h};end=Date.now()+h.left*1000;bots={};spawn();if(late)me.rid=0}R.win=h.win||null;bots=p.b||{}}}}
+function lobbies(){$('lobbies').replaceChildren(...NAMES.map((n,m)=>{const b=document.createElement('button'),c=Object.keys(seats[m]||{}).length;b.textContent=`${n}: ${db?c+'/9':'offline'}`;b.disabled=!db||c>=9;b.onclick=()=>join(m);return b}));
+if(!db)return;const free=[0,1,2].find(m=>Object.keys(seats[m]||{}).length<9);waiting=waiting||free==null;if(lobby==null&&waiting){if(free==null)$('status').textContent='All lobbies are full. You will join as soon as a seat opens.';else join(free)}}
+lobbies();
+if(window.FB&&window.firebase){firebase.initializeApp(FB);firebase.auth().signInAnonymously().then(c=>{uid=c.user.uid;db=firebase.database();db.ref('seats').on('value',s=>{seats=s.val()||{};lobbies()});db.ref('.info/connected').on('value',s=>{if(!s.val()&&lobby!=null)leave()})}).catch(e=>$('status').textContent='Could not connect: '+e.message)}
+else $('status').textContent='Online play is off until Firebase is set up in config.js. Practice works now.';
+
+$('practice').onclick=()=>{reset();G=mine;show(true)};$('back').onclick=leave;
+$('go').onclick=e=>{if(isHost()){$('brush').value='';begin()}else $('info').textContent='The host starts the match.';e.target.blur()};
+function tick(dt){const now=Date.now();step(dt,now);if(!$('game').hidden)draw();
+if(lobby!=null&&now-sent>100){sent=now;const{x,y,a,hp,walls,taken,shots,rid,flag,cap,t}=me,host=isHost();
+db.ref(`rooms/${lobby}/${seat}`).set({id:myId,t,x:x|0,y:y|0,a:+a.toFixed(2),hp:hp|0,walls,taken,shots:shots.filter(s=>now-s.n<600),rid,flag,cap,b:host?bots:null,R:host&&R?{id:R.id,p:R.p,mode:R.mode,map:R.map,win:R.win,left:Math.round((end-now)/1000)}:null})}}
+let last=performance.now();(function loop(t){tick(Math.max(0,Math.min(.05,(t-last)/1000)));last=t;requestAnimationFrame(loop)})(last);
+setInterval(()=>{if(document.hidden)tick(.05)},100);
+function point(e){const r=$('c').getBoundingClientRect();mouse.x=(e.clientX-r.left)*960/r.width;mouse.y=(e.clientY-r.top)*640/r.height;const br=$('brush').value,x=mouse.x/T|0,y=mouse.y/T|0,n=y*W+x;
+if(br&&mouse.d&&!R&&lobby==null&&x>0&&y>0&&x<W-1&&y<H-1){mine=G=mine.slice(0,n)+br+mine.slice(n+1);save('bsgMap',mine)}}
+$('c').onpointerdown=e=>{mouse.d=1;point(e)};onpointermove=point;onpointerup=()=>mouse.d=0;
+$('brush').onchange=()=>{if($('brush').value){R=null;bots={};bullets=[];G=mine}$('brush').blur()};
+onkeydown=e=>{const k=e.key.toLowerCase();keys[k]=1;if(k=='1')me.slot=0;if(k=='2')me.slot=1;if(k=='q'&&R&&me.rid==R.id&&me.mat>0&&me.walls.length<12){const x=me.x+Math.cos(me.a)*T,y=me.y+Math.sin(me.a)*T;if(cell(x,y)!='#'){me.walls=[...me.walls,(y/T|0)*W+(x/T|0)];me.mat--;SND.wall()}}};
+onkeyup=e=>keys[e.key.toLowerCase()]=0;onblur=()=>{keys={};mouse.d=0};
+</script>
